@@ -803,6 +803,23 @@ func TestTopologyNetworkPolicyAllowsPentestWorkerIngress(t *testing.T) {
 	}
 }
 
+func TestTopologyNetworkPolicyAllowsCrewAIWorkerIngress(t *testing.T) {
+	// The CrewAI agent's tools (HTTP probes, port checks, nmap) must reach the
+	// sandbox too; otherwise every tool call silently times out.
+	policy := topologyNetworkPolicy(
+		"aegis-war-room-scan-1",
+		"scan-1",
+		"aegis-target",
+		TopologyWorkload{Name: "aegis-target", Image: "python:3.12-alpine", Ports: []TopologyPort{{Port: 8080}}},
+		[]TopologyWorkload{{Name: "aegis-target", Image: "python:3.12-alpine", Ports: []TopologyPort{{Port: 8080}}}},
+		topologyFlowMap{},
+	)
+
+	if !ingressPeerExists(policy.Spec.Ingress, map[string]string{"app": "crewai-worker-mvp"}, int32(8080)) {
+		t.Fatalf("expected crewai worker ingress on 8080 in %s: %#v", policy.Name, policy.Spec.Ingress)
+	}
+}
+
 func TestSandboxTopologyAcceptsWorkloadsAlias(t *testing.T) {
 	var topology SandboxTopology
 	if err := json.Unmarshal([]byte(`{
