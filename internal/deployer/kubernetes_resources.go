@@ -145,7 +145,7 @@ func topologyNetworkPolicy(namespace, scanID, name string, workload TopologyWork
 				networkingv1.PolicyTypeIngress,
 				networkingv1.PolicyTypeEgress,
 			},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{pentestWorkerIngressRule(workload.normalizedPorts())},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{attackWorkerIngressRule(workload.normalizedPorts())},
 			Egress:  []networkingv1.NetworkPolicyEgressRule{externalMockEgressRule(scanID)},
 		},
 	}
@@ -288,13 +288,23 @@ func topologyPeerIngressRule(scanID, source string, ports []TopologyPort) networ
 	}
 }
 
-func pentestWorkerIngressRule(ports []TopologyPort) networkingv1.NetworkPolicyIngressRule {
+// attackWorkerIngressRule lets the Aegis workers that probe the sandbox reach
+// its exposed ports: the pentest worker (scanners) and the CrewAI worker (the
+// agent's HTTP, port-check and nmap tools).
+func attackWorkerIngressRule(ports []TopologyPort) networkingv1.NetworkPolicyIngressRule {
 	return networkingv1.NetworkPolicyIngressRule{
-		From: []networkingv1.NetworkPolicyPeer{{
-			NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "aegis-system"}},
-			PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"app": "pentest-worker-mvp"}},
-		}},
+		From: []networkingv1.NetworkPolicyPeer{
+			aegisSystemWorkerPeer("pentest-worker-mvp"),
+			aegisSystemWorkerPeer("crewai-worker-mvp"),
+		},
 		Ports: topologyNetworkPolicyPorts(ports),
+	}
+}
+
+func aegisSystemWorkerPeer(app string) networkingv1.NetworkPolicyPeer {
+	return networkingv1.NetworkPolicyPeer{
+		NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "aegis-system"}},
+		PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"app": app}},
 	}
 }
 
