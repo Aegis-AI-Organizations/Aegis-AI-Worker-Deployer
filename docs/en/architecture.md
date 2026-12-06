@@ -1,53 +1,28 @@
-# 🏗️ Deployer Architecture: Digital Twin Rendering Engine
+# Deployer Architecture: Sandbox Rendering Engine
 
-The **Aegis AI Deployer Worker** is the platform's "Replication Engine". Written in **Go** for its native Kubernetes integration, it is responsible for reconstructing isolated, high-fidelity replicas of client infrastructure to enable safe offensive testing.
+The **Aegis AI Deployer Worker** is a **Go** Temporal worker that builds the per-scan sandbox in Kubernetes and tears it down afterwards. See [the API](./api.md) for its activities.
 
----
+## Design
 
-## 🏗️ Core Design Principles
+1. **Topology supplied by the Brain.** The Deployer renders the topology it receives in `CreateSandbox`; it does not query Neo4j itself.
+2. **Dedicated namespace.** Each scan gets `aegis-war-room-<scan_id>`, not a `sandbox-*` name.
+3. **Orchestration.** The Brain drives it through Temporal activities on `DEPLOYER_TASK_QUEUE`.
 
-The Deployer Worker is built for **accuracy**, **isolation**, and **speed**:
+## Isolation as implemented
 
-1. **Graph-to-Manifest Translation**: Reconstructs infrastructure state by querying the **Neo4j** attack graph and generating corresponding Kubernetes manifests and network policies.
-2. **Deterministic Sandboxing**: Provisions ephemeral environments in dedicated `sandbox-*` namespaces, ensuring every Digital Twin is a clean, isolated replica of the target.
-3. **Internal Orchestration**: Directed by the `Aegis-AI-Brain` via **Temporal**, ensuring that the provisioning of complex "Mission Zones" is resilient and reliable.
+- **NetworkPolicy:** the worker creates ordinary namespaced `networking.k8s.io/v1` NetworkPolicies with default-deny egress, DNS and external-mock exceptions and the declared topology flows. It does not create Cilium cluster-wide policies.
+- **Runtime:** a RuntimeClass is optional (`SANDBOX_RUNTIME_CLASS`). If it is empty or unavailable, the worker falls back to the cluster default runtime, so gVisor is not guaranteed. See [gVisor](../Infra/gvisor-sandbox.md).
+- **Limits:** per-scan ResourceQuota and LimitRange objects are applied.
+- **Fidelity:** rendering covers the supported topology fields (workloads, services, startup, files, resources, security contexts, readiness), not the exact security context of the real target, and not autoscaling groups, ingress or load balancers.
 
----
+KEDA scaling and the least-privilege RBAC of the worker's service account are deployment configuration, not verified here.
 
-## 🔐 Security & Sandbox Bounding
-
-Since these workers deploy potentially vulnerable infrastructure, they implement extreme security boundaries.
-
-- **Kernel Isolation (gVisor)**: Every Digital Twin component is provisioned using the **gVisor** (`runsc`) runtime class, providing strong syscall-level isolation from the underlying host.
-- **Micro-segmentation (Cilium)**: Automatically applies strict **Cilium Cluster-wide Network Policies** to the sandbox, preventing any unintended lateral movement to the internal Aegis Core or other sandboxes.
-- **RBAC Segmentation**: The worker operates with a restricted **ServiceAccount**, authorized only to manage resources within the explicitly designated sandbox namespaces.
-
----
-
-## 🌊 Dynamic Scaling (KEDA)
-
-The Deployer pool is managed by **KEDA** (Kubernetes Event-Driven Autoscaling) to handle parallel campaign deployments:
-
-- **Demand-Reactive Scaling**: Adjusts the worker count based on the number of "Deployment" tasks in the Temporal queue.
-- **Scale-to-Zero**: When no deployments are active, the pool scales down to **0 replicas**, optimizing resource usage.
-
----
-
-## 🛰️ Deployment Logic
-
-The worker handles the translation of:
-- **Service Topologies**: Auto-scaling groups, deployments, and stateful sets.
-- **Network Metadata**: Ingress rules, load balancers, and internal DNS entries.
-- **Security Contexts**: Replicating the exact privilege level and runtime constraints of the real target.
+## Flow
 
 ```mermaid
 graph TD
-    Neo4j[(Neo4j Graph)] -- "Topology Data" --> Deployer[Deployer Worker (Go)]
-    Deployer -- "Render" --> K8s[Target K8s Cluster]
-    K8s -- "Deploy" --> Sandbox[Isolated Digital Twin]
-    Sandbox -- "Ready" --> Brain[Brain Orchestrator]
+    Brain[Brain workflow] -- "CreateSandbox(topology)" --> Deployer[Deployer worker]
+    Deployer -- "render" --> K8s[Kubernetes namespace]
+    K8s --> Sandbox[Sandbox workloads]
+    Deployer -- "endpoints and summary" --> Brain
 ```
-
----
-
-*Aegis AI Infrastructure & Digital Twins — 2026*
