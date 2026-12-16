@@ -458,16 +458,23 @@ func (a *Activities) createSandboxLimitRange(ctx context.Context, namespace, sca
 	return nil
 }
 
-func (a *Activities) sandboxRuntimeClassName(ctx context.Context) *string {
+func (a *Activities) sandboxRuntimeClassName(ctx context.Context) (*string, error) {
 	runtimeClassName := strings.TrimSpace(os.Getenv(sandboxRuntimeClassEnv))
+	required := strings.EqualFold(strings.TrimSpace(os.Getenv(sandboxRequireRuntimeClassEnv)), "true")
 	if runtimeClassName == "" {
-		return nil
+		if required {
+			return nil, fmt.Errorf("%s must be set when %s=true", sandboxRuntimeClassEnv, sandboxRequireRuntimeClassEnv)
+		}
+		return nil, nil
 	}
 	if _, err := a.k8s.NodeV1().RuntimeClasses().Get(ctx, runtimeClassName, metav1.GetOptions{}); err != nil {
+		if required {
+			return nil, fmt.Errorf("required runtimeclass %q unavailable (%s=true): %w", runtimeClassName, sandboxRequireRuntimeClassEnv, err)
+		}
 		log.Printf("[CreateSandbox] runtimeclass %q unavailable; using cluster default runtime: %v", runtimeClassName, err)
-		return nil
+		return nil, nil
 	}
-	return ptrString(runtimeClassName)
+	return ptrString(runtimeClassName), nil
 }
 
 // resourcesForProfile resolves a named SandboxRequest.ResourceProfile to
@@ -492,7 +499,10 @@ func resourcesForProfile(profile string) *corev1.ResourceRequirements {
 }
 
 func (a *Activities) createPod(ctx context.Context, namespace, podName, scanID, image, mockDNSIP, resourceProfile string) error {
-	runtimeClassName := a.sandboxRuntimeClassName(ctx)
+	runtimeClassName, err := a.sandboxRuntimeClassName(ctx)
+	if err != nil {
+		return err
+	}
 	dnsPolicy := corev1.DNSClusterFirst
 	var dnsConfig *corev1.PodDNSConfig
 	if strings.TrimSpace(mockDNSIP) != "" {
@@ -529,7 +539,7 @@ func (a *Activities) createPod(ctx context.Context, namespace, podName, scanID, 
 		},
 	}
 
-	_, err := a.k8s.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
+	_, err = a.k8s.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		log.Printf("[CreateSandbox] pod %s/%s already exists", namespace, podName)
 		return nil

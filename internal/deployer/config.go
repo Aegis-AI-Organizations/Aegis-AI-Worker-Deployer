@@ -15,7 +15,12 @@ const (
 	topologyMockSecretPrefix = "aegis-mock-secret"
 	sandboxRuntimeClassName  = "gvisor"
 	sandboxRuntimeClassEnv   = "SANDBOX_RUNTIME_CLASS"
-	retainSandboxEnv         = "RETAIN_WAR_ROOM_NAMESPACES"
+	// When true, a missing or unavailable runtime class is a hard error
+	// instead of a silent fallback to the cluster default runtime. The
+	// reference scenario sets this so a scan never "succeeds" without the
+	// gVisor isolation it claims to provide.
+	sandboxRequireRuntimeClassEnv = "SANDBOX_REQUIRE_RUNTIME_CLASS"
+	retainSandboxEnv              = "RETAIN_WAR_ROOM_NAMESPACES"
 
 	// Resource quota env vars and defaults — override to tune per-sandbox limits.
 	sandboxQuotaRequestsCPUEnv = "SANDBOX_QUOTA_REQUESTS_CPU"

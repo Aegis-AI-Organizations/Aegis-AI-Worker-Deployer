@@ -1234,7 +1234,10 @@ func (a *Activities) createDeployment(ctx context.Context, namespace, scanID, na
 		dnsConfig = sandboxDNSConfig(namespace, mockDNSIP)
 	}
 	labels := topologyLabels(scanID, name)
-	runtimeClassName := a.sandboxRuntimeClassName(ctx)
+	runtimeClassName, rcErr := a.sandboxRuntimeClassName(ctx)
+	if rcErr != nil {
+		return rcErr
+	}
 	podSpec := corev1.PodSpec{
 		RuntimeClassName: runtimeClassName,
 		DNSPolicy:        dnsPolicy,

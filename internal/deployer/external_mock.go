@@ -472,7 +472,10 @@ func (a *Activities) createExternalMockDeployment(ctx context.Context, namespace
 	replicas := int32(1)
 	labels := externalMockLabels(scanID)
 	mode := int32(420)
-	runtimeClassName := a.sandboxRuntimeClassName(ctx)
+	runtimeClassName, rcErr := a.sandboxRuntimeClassName(ctx)
+	if rcErr != nil {
+		return rcErr
+	}
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   externalMockName,
