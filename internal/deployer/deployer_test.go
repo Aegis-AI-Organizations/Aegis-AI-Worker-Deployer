@@ -2961,3 +2961,58 @@ func TestExternalMockNginxConfigEscapesRoutePayloadAndAppliesLatency(t *testing.
 		}
 	}
 }
+
+func TestCreateSandboxResolvesZeroPortWorkloadEndpointToPodIP(t *testing.T) {
+	ctx := context.Background()
+	namespace := "aegis-war-room-scan-1"
+	k8s := fake.NewSimpleClientset(fakeSandboxRuntimeClass())
+	createdDeployments := map[string]*appsv1.Deployment{}
+	k8s.PrependReactor("create", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		createAction := action.(k8stesting.CreateAction)
+		deployment := createAction.GetObject().(*appsv1.Deployment)
+		createdDeployments[deployment.Name] = deployment
+		return true, deployment, nil
+	})
+	k8s.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getAction := action.(k8stesting.GetAction)
+		deployment := createdDeployments[getAction.GetName()]
+		if deployment == nil {
+			return false, nil, nil
+		}
+		readyDeployment := deployment.DeepCopy()
+		readyDeployment.Namespace = namespace
+		readyDeployment.Generation = 1
+		readyDeployment.Status = appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			UpdatedReplicas:    *deployment.Spec.Replicas,
+			AvailableReplicas:  *deployment.Spec.Replicas,
+		}
+		return true, readyDeployment, nil
+	})
+	_, err := k8s.CoreV1().Pods(namespace).Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "target-pod",
+			Labels: topologyLabels("scan-1", "target"),
+		},
+		Status: corev1.PodStatus{PodIP: "10.42.0.7"},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("seed pod: %v", err)
+	}
+
+	activities := NewActivities(k8s)
+	response, err := activities.CreateSandbox(ctx, SandboxRequest{
+		ScanID: "scan-1",
+		TopologyJSON: `{
+			"services": [
+				{"name": "target", "image": "gitea/gitea:1.22"}
+			]
+		}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateSandbox returned error: %v", err)
+	}
+	if response.Endpoint != "10.42.0.7" {
+		t.Fatalf("unexpected endpoint: %s", response.Endpoint)
+	}
+}

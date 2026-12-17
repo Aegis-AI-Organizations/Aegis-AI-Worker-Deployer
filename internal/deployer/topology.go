@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -438,6 +439,9 @@ func (a *Activities) createTopologySandbox(ctx context.Context, scanID, namespac
 			continue
 		}
 		endpoint := workloadEndpoint(namespace, name, ports)
+		if len(ports) == 0 {
+			endpoint = a.workloadPodIP(ctx, namespace, scanID, name)
+		}
 		updateWorkloadStatus(statuses, name, "ready", endpoint, "")
 	}
 
@@ -507,6 +511,12 @@ func (a *Activities) createTopologySandbox(ctx context.Context, scanID, namespac
 	endpoint := fmt.Sprintf("http://%s.%s.svc.cluster.local", endpointServiceName, namespace)
 	if endpointPort > 0 {
 		endpoint = fmt.Sprintf("%s:%d", endpoint, endpointPort)
+	}
+	if len(topologyPortsForWorkload(createdWorkloads, endpointServiceName)) == 0 {
+		// No Service exists for a zero-port workload; use its Pod IP.
+		if status, ok := findWorkloadStatus(statuses, endpointServiceName); ok && status.Endpoint != "" {
+			endpoint = status.Endpoint
+		}
 	}
 	log.Printf("[CreateSandbox] scan=%s topology sandbox ready endpoint=%s", scanID, endpoint)
 	return SandboxResponse{
@@ -1764,6 +1774,18 @@ func workloadReadinessProbe(_ []corev1.ContainerPort) *corev1.Probe {
 	// Topology ports describe intended exposure, but extracted containers may not
 	// actually listen on those ports. Avoid false not-ready states in sandboxes.
 	return nil
+}
+
+// workloadPodIP returns the bare IP of the first Pod backing a workload, or ""
+// when none is found. Used for zero-port workloads that have no Service.
+func (a *Activities) workloadPodIP(ctx context.Context, namespace, scanID, name string) string {
+	pods, err := a.k8s.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labels.SelectorFromSet(topologyLabels(scanID, name)).String(),
+	})
+	if err != nil || len(pods.Items) == 0 {
+		return ""
+	}
+	return pods.Items[0].Status.PodIP
 }
 
 func (a *Activities) createTopologyService(ctx context.Context, namespace, scanID, name string, workload TopologyWorkload) error {
