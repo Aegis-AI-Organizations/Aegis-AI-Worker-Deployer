@@ -1700,6 +1700,9 @@ func (a *Activities) waitForStatefulSetReady(ctx context.Context, namespace, nam
 		if err != nil {
 			return fmt.Errorf("read statefulset %s/%s: %w", namespace, name, err)
 		}
+		if err := checkWorkloadPodImageErrors(ctx, a.k8s, namespace, name); err != nil {
+			return err
+		}
 
 		expected := int32(1)
 		if statefulSet.Spec.Replicas != nil {

@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
 )
 
 func (a *Activities) createNamespace(ctx context.Context, namespace, scanID string) error {
@@ -582,6 +583,9 @@ func (a *Activities) waitForDeploymentReady(ctx context.Context, namespace, name
 		if err != nil {
 			return fmt.Errorf("read deployment %s/%s: %w", namespace, name, err)
 		}
+		if err := checkWorkloadPodImageErrors(ctx, a.k8s, namespace, name); err != nil {
+			return err
+		}
 
 		expected := int32(1)
 		if deployment.Spec.Replicas != nil {
@@ -677,6 +681,19 @@ func podStatusSummary(pod *corev1.Pod) string {
 		len(pod.Status.ContainerStatuses),
 		strings.Join(containerSummaries, ","),
 	)
+}
+
+func checkWorkloadPodImageErrors(ctx context.Context, k8s kubernetes.Interface, namespace, workloadName string) error {
+	pods, err := k8s.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + workloadName})
+	if err != nil {
+		return nil
+	}
+	for i := range pods.Items {
+		if err := checkImageErrors(&pods.Items[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkImageErrors(pod *corev1.Pod) error {
