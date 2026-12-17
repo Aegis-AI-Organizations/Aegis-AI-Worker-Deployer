@@ -1664,7 +1664,17 @@ func (a *Activities) createRegistryPullSecret(ctx context.Context, namespace, na
 		Type:       corev1.SecretTypeDockerConfigJson,
 		Data:       map[string][]byte{corev1.DockerConfigJsonKey: dockerConfigJSON},
 	}
-	if _, err := a.k8s.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	if _, err := a.k8s.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{}); apierrors.IsAlreadyExists(err) {
+		current, getErr := a.k8s.CoreV1().Secrets(namespace).Get(ctx, secretName, metav1.GetOptions{})
+		if getErr != nil {
+			return "", fmt.Errorf("read registry secret %s/%s: %w", namespace, secretName, getErr)
+		}
+		current.Type = secret.Type
+		current.Data = secret.Data
+		if _, updateErr := a.k8s.CoreV1().Secrets(namespace).Update(ctx, current, metav1.UpdateOptions{}); updateErr != nil {
+			return "", fmt.Errorf("update registry secret %s/%s: %w", namespace, secretName, updateErr)
+		}
+	} else if err != nil {
 		return "", fmt.Errorf("create registry secret %s/%s: %w", namespace, secretName, err)
 	}
 	return secretName, nil

@@ -2114,6 +2114,24 @@ func TestCreateRegistryPullSecretToleratesAlreadyExists(t *testing.T) {
 	if name != "api-registry" {
 		t.Fatalf("unexpected secret name: %s", name)
 	}
+	secret, err := k8s.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secret.Type != corev1.SecretTypeDockerConfigJson || !strings.Contains(string(secret.Data[corev1.DockerConfigJsonKey]), "hunter2") {
+		t.Fatal("retry must replace stale registry credentials with the current dockerconfigjson")
+	}
+}
+
+func TestCheckWorkloadPodImageErrorsReturnsListError(t *testing.T) {
+	k8s := fake.NewSimpleClientset()
+	k8s.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("pod list unavailable")
+	})
+	err := checkWorkloadPodImageErrors(context.Background(), k8s, "scan", "api")
+	if err == nil || !strings.Contains(err.Error(), "pod list unavailable") {
+		t.Fatalf("expected pod list error, got %v", err)
+	}
 }
 
 func TestCreateSandboxCreatesRegistryPullSecretForStatefulTopologyWorkload(t *testing.T) {

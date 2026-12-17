@@ -686,7 +686,7 @@ func podStatusSummary(pod *corev1.Pod) string {
 func checkWorkloadPodImageErrors(ctx context.Context, k8s kubernetes.Interface, namespace, workloadName string) error {
 	pods, err := k8s.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + workloadName})
 	if err != nil {
-		return nil
+		return fmt.Errorf("list pods for workload %s/%s: %w", namespace, workloadName, err)
 	}
 	for i := range pods.Items {
 		if err := checkImageErrors(&pods.Items[i]); err != nil {
