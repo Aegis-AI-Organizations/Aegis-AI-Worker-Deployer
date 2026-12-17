@@ -240,6 +240,7 @@ func (w *TopologyWorkload) UnmarshalJSON(data []byte) error {
 		PodSecurityContext: alias.PodSecurityContext,
 		Stateful:           alias.Stateful,
 		Service:            alias.Service,
+		Registry:           alias.Registry,
 	}
 	return nil
 }

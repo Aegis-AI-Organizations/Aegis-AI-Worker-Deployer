@@ -20,6 +20,25 @@ type SandboxRequest struct {
 	ResourceProfile string `json:"resource_profile,omitempty"`
 }
 
+type RegistryAuth struct {
+	Host     string `json:"host,omitempty"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+}
+
+func (r RegistryAuth) MarshalJSON() ([]byte, error) {
+	type alias struct {
+		Host     string `json:"host,omitempty"`
+		Username string `json:"username,omitempty"`
+		Password string `json:"password,omitempty"`
+	}
+	redacted := alias{Host: r.Host, Username: r.Username}
+	if r.Password != "" {
+		redacted.Password = "[REDACTED]"
+	}
+	return json.Marshal(redacted)
+}
+
 type SandboxResponse struct {
 	Namespace        string                   `json:"namespace"`
 	Endpoint         string                   `json:"endpoint"`
@@ -165,6 +184,7 @@ type TopologyWorkload struct {
 	PodSecurityContext *corev1.PodSecurityContext  `json:"pod_security_context,omitempty"`
 	Stateful           bool                        `json:"stateful,omitempty"`
 	Service            TopologyService             `json:"service,omitempty"`
+	Registry           *RegistryAuth               `json:"registry,omitempty"`
 }
 
 type TopologyInitContainer struct {
@@ -231,6 +251,7 @@ type topologyWorkloadAlias struct {
 	PodSecurityContext      *corev1.PodSecurityContext  `json:"pod_security_context,omitempty"`
 	Stateful                bool                        `json:"stateful,omitempty"`
 	Service                 TopologyService             `json:"service,omitempty"`
+	Registry                *RegistryAuth               `json:"registry,omitempty"`
 }
 
 type sandboxTopologyAlias struct {
