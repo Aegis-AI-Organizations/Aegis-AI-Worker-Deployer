@@ -2,6 +2,7 @@ package deployer
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1222,6 +1223,10 @@ func (a *Activities) createDeployment(ctx context.Context, namespace, scanID, na
 	if err := a.createWorkloadFileResources(ctx, namespace, name, workload); err != nil {
 		return err
 	}
+	registrySecretName, err := a.createRegistryPullSecret(ctx, namespace, name, workload)
+	if err != nil {
+		return err
+	}
 	containerPorts := workload.containerPorts()
 	readinessProbe := workloadReadinessProbe(containerPorts)
 	var livenessProbe *corev1.Probe
@@ -1260,6 +1265,9 @@ func (a *Activities) createDeployment(ctx context.Context, namespace, scanID, na
 		}},
 	}
 	podSpec.InitContainers = append(workload.waitForInitContainers(workloads), podSpec.InitContainers...)
+	if registrySecretName != "" {
+		podSpec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: registrySecretName}}
+	}
 	if workload.Stateful {
 		return a.createStatefulSet(ctx, namespace, scanID, name, labels, replicas, podSpec, workload)
 	}
@@ -1282,7 +1290,7 @@ func (a *Activities) createDeployment(ctx context.Context, namespace, scanID, na
 		},
 	}
 
-	_, err := a.k8s.AppsV1().Deployments(namespace).Create(ctx, deployment, metav1.CreateOptions{})
+	_, err = a.k8s.AppsV1().Deployments(namespace).Create(ctx, deployment, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		log.Printf("[CreateSandbox] deployment %s/%s already exists", namespace, name)
 		return nil
@@ -1624,8 +1632,43 @@ func fileKey(filePath string) string {
 	return key
 }
 
-func workloadConfigMapName(name string) string    { return name + "-config" }
-func workloadSecretName(name string) string       { return name + "-secret" }
+func workloadConfigMapName(name string) string      { return name + "-config" }
+func workloadSecretName(name string) string         { return name + "-secret" }
+func workloadRegistrySecretName(name string) string { return name + "-registry" }
+
+func buildDockerConfigJSON(registry RegistryAuth) ([]byte, error) {
+	auth := base64.StdEncoding.EncodeToString([]byte(registry.Username + ":" + registry.Password))
+	config := map[string]map[string]map[string]string{
+		"auths": {
+			registry.Host: {
+				"username": registry.Username,
+				"password": registry.Password,
+				"auth":     auth,
+			},
+		},
+	}
+	return json.Marshal(config)
+}
+
+func (a *Activities) createRegistryPullSecret(ctx context.Context, namespace, name string, workload TopologyWorkload) (string, error) {
+	if workload.Registry == nil {
+		return "", nil
+	}
+	secretName := workloadRegistrySecretName(name)
+	dockerConfigJSON, err := buildDockerConfigJSON(*workload.Registry)
+	if err != nil {
+		return "", fmt.Errorf("build registry secret for %s: %w", name, err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: secretName},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: dockerConfigJSON},
+	}
+	if _, err := a.k8s.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", fmt.Errorf("create registry secret %s/%s: %w", namespace, secretName, err)
+	}
+	return secretName, nil
+}
 func workloadConfigVolumeName(name string) string { return name + "-config" }
 func workloadSecretVolumeName(name string) string { return name + "-secret" }
 func workloadPostgresBootstrapName(name string) string {
