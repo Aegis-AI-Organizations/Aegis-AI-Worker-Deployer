@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/Aegis-AI-Organizations/aegis-ai-worker-deployer/internal/brainclient"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -65,7 +66,7 @@ func Run(ctx context.Context) error {
 	w := newWorker(temporalClient, getenv("DEPLOYER_TASK_QUEUE", defaultTaskQueue), worker.Options{
 		WorkerStopTimeout: stopTimeout,
 	})
-	activities := NewActivities(k8s)
+	activities := NewActivitiesWithBrainClient(k8s, newBrainClient())
 	w.RegisterActivityWithOptions(activities.CreateSandbox, activity.RegisterOptions{Name: "CreateSandbox"})
 	w.RegisterActivityWithOptions(activities.DestroySandbox, activity.RegisterOptions{Name: "DestroySandbox"})
 	w.RegisterActivityWithOptions(activities.SeedTargetDatabases, activity.RegisterOptions{Name: "SeedTargetDatabases"})
@@ -123,4 +124,23 @@ func temporalTLSConfig() (*tls.Config, error) {
 	}
 	config.Certificates = []tls.Certificate{certificate}
 	return config, nil
+}
+
+// newBrainClient builds the mTLS client used to redeem registry credential
+// references. On failure it returns nil (degraded mode): the worker keeps
+// running and only registry redemption fails, at call time.
+func newBrainClient() registryCredentialRedeemer {
+	addr := getenv("BRAIN_GRPC_ADDR", "brain:50051")
+	client, err := brainclient.NewClient(addr, brainclient.TLSConfig{
+		Enable:     true,
+		CAPath:     getenv("BRAIN_TLS_CA_CERT", "/etc/brain/certs/ca.crt"),
+		CertPath:   getenv("BRAIN_TLS_CLIENT_CERT", "/etc/brain/certs/tls.crt"),
+		KeyPath:    getenv("BRAIN_TLS_CLIENT_KEY", "/etc/brain/certs/tls.key"),
+		ServerName: getenv("BRAIN_TLS_SERVER_NAME", ""),
+	})
+	if err != nil {
+		log.Printf("WARNING: Brain gRPC unavailable at %s (%v); private registry credential redemption will fail until restart", addr, err)
+		return nil
+	}
+	return client
 }

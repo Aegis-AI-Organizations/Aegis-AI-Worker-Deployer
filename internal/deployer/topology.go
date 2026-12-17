@@ -1665,7 +1665,21 @@ func (a *Activities) createRegistryPullSecret(ctx context.Context, namespace, na
 		return "", nil
 	}
 	secretName := workloadRegistrySecretName(name)
-	dockerConfigJSON, err := buildDockerConfigJSON(*workload.Registry)
+	registry := *workload.Registry
+	if registry.Ref != "" && registry.Password == "" {
+		if a.brainClient == nil {
+			return "", fmt.Errorf("redeem registry credential for %s: brain client not configured", name)
+		}
+		host, username, password, found, err := a.brainClient.RedeemRegistryCredential(ctx, registry.Ref)
+		if err != nil {
+			return "", fmt.Errorf("redeem registry credential for %s: %w", name, err)
+		}
+		if !found {
+			return "", fmt.Errorf("registry credential reference %q not found or expired", registry.Ref)
+		}
+		registry.Host, registry.Username, registry.Password = host, username, password
+	}
+	dockerConfigJSON, err := buildDockerConfigJSON(registry)
 	if err != nil {
 		return "", fmt.Errorf("build registry secret for %s: %w", name, err)
 	}

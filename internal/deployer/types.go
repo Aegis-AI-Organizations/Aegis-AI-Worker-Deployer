@@ -1,6 +1,7 @@
 package deployer
 
 import (
+	"context"
 	"encoding/json"
 
 	corev1 "k8s.io/api/core/v1"
@@ -24,6 +25,7 @@ type RegistryAuth struct {
 	Host     string `json:"host,omitempty"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
+	Ref      string `json:"ref,omitempty"`
 }
 
 func (r RegistryAuth) MarshalJSON() ([]byte, error) {
@@ -31,8 +33,9 @@ func (r RegistryAuth) MarshalJSON() ([]byte, error) {
 		Host     string `json:"host,omitempty"`
 		Username string `json:"username,omitempty"`
 		Password string `json:"password,omitempty"`
+		Ref      string `json:"ref,omitempty"`
 	}
-	redacted := alias{Host: r.Host, Username: r.Username}
+	redacted := alias{Host: r.Host, Username: r.Username, Ref: r.Ref}
 	if r.Password != "" {
 		redacted.Password = "[REDACTED]"
 	}
@@ -282,10 +285,21 @@ type databaseSchemaAlias struct {
 	Tables                   []DatabaseTable `json:"tables,omitempty"`
 }
 
+// registryCredentialRedeemer exchanges a short-lived credential reference for
+// the real registry credentials (implemented by brainclient.Client).
+type registryCredentialRedeemer interface {
+	RedeemRegistryCredential(ctx context.Context, ref string) (host, username, password string, found bool, err error)
+}
+
 type Activities struct {
-	k8s kubernetes.Interface
+	k8s         kubernetes.Interface
+	brainClient registryCredentialRedeemer
 }
 
 func NewActivities(k8s kubernetes.Interface) *Activities {
 	return &Activities{k8s: k8s}
+}
+
+func NewActivitiesWithBrainClient(k8s kubernetes.Interface, brainClient registryCredentialRedeemer) *Activities {
+	return &Activities{k8s: k8s, brainClient: brainClient}
 }
