@@ -2007,6 +2007,260 @@ func TestCreateSandboxDoesNotReadNamespaces(t *testing.T) {
 	}
 }
 
+func TestCreateSandboxCreatesRegistryPullSecretForTopologyWorkloadWithRegistry(t *testing.T) {
+	ctx := context.Background()
+	namespace := "aegis-war-room-scan-1"
+	k8s := fake.NewSimpleClientset()
+	var createdDeployment *appsv1.Deployment
+	k8s.PrependReactor("create", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		createdDeployment = action.(k8stesting.CreateAction).GetObject().(*appsv1.Deployment)
+		return true, createdDeployment, nil
+	})
+	k8s.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ready := createdDeployment.DeepCopy()
+		ready.Namespace = namespace
+		ready.Generation = 1
+		ready.Status = appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
+		return true, ready, nil
+	})
+	k8s.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, action.(k8stesting.CreateAction).GetObject(), nil
+	})
+
+	activities := NewActivities(k8s)
+	_, err := activities.CreateSandbox(ctx, SandboxRequest{
+		ScanID: "scan-1",
+		TopologyJSON: `{"deployments": [{
+			"name": "api",
+			"image": "registry.example.com/org/api:1.0",
+			"ports": [{"port": 8080}],
+			"registry": {"host": "registry.example.com", "username": "bot", "password": "hunter2"}
+		}]}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateSandbox returned error: %v", err)
+	}
+
+	secret, err := k8s.CoreV1().Secrets(namespace).Get(ctx, "api-registry", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected registry secret to be created: %v", err)
+	}
+	if secret.Type != corev1.SecretTypeDockerConfigJson {
+		t.Fatalf("unexpected secret type: %s", secret.Type)
+	}
+	if !strings.Contains(string(secret.Data[corev1.DockerConfigJsonKey]), "registry.example.com") {
+		t.Fatalf("dockerconfigjson missing registry host: %s", secret.Data[corev1.DockerConfigJsonKey])
+	}
+
+	if createdDeployment == nil {
+		t.Fatalf("expected a deployment to be created")
+	}
+	pullSecrets := createdDeployment.Spec.Template.Spec.ImagePullSecrets
+	if len(pullSecrets) != 1 || pullSecrets[0].Name != "api-registry" {
+		t.Fatalf("expected PodSpec.ImagePullSecrets to reference api-registry, got %+v", pullSecrets)
+	}
+}
+
+func TestCreateSandboxLeavesImagePullSecretsNilWithoutRegistry(t *testing.T) {
+	ctx := context.Background()
+	namespace := "aegis-war-room-scan-1"
+	k8s := fake.NewSimpleClientset()
+	var createdDeployment *appsv1.Deployment
+	k8s.PrependReactor("create", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		createdDeployment = action.(k8stesting.CreateAction).GetObject().(*appsv1.Deployment)
+		return true, createdDeployment, nil
+	})
+	k8s.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ready := createdDeployment.DeepCopy()
+		ready.Namespace = namespace
+		ready.Generation = 1
+		ready.Status = appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
+		return true, ready, nil
+	})
+	k8s.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, action.(k8stesting.CreateAction).GetObject(), nil
+	})
+
+	activities := NewActivities(k8s)
+	_, err := activities.CreateSandbox(ctx, SandboxRequest{
+		ScanID:       "scan-1",
+		TopologyJSON: `{"deployments": [{"name": "api", "image": "node:20", "ports": [{"port": 8080}]}]}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateSandbox returned error: %v", err)
+	}
+	if createdDeployment == nil {
+		t.Fatalf("expected a deployment to be created")
+	}
+	if len(createdDeployment.Spec.Template.Spec.ImagePullSecrets) != 0 {
+		t.Fatalf("expected no ImagePullSecrets, got %+v", createdDeployment.Spec.Template.Spec.ImagePullSecrets)
+	}
+	if _, err := k8s.CoreV1().Secrets(namespace).Get(ctx, "api-registry", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected no registry secret, got err=%v", err)
+	}
+}
+
+func TestCreateRegistryPullSecretToleratesAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	namespace := "aegis-war-room-scan-1"
+	workload := TopologyWorkload{Name: "api", Registry: &RegistryAuth{Host: "r.example.com", Username: "bot", Password: "hunter2"}}
+	k8s := fake.NewSimpleClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "api-registry", Namespace: namespace}})
+	activities := NewActivities(k8s)
+
+	name, err := activities.createRegistryPullSecret(ctx, namespace, "api", workload)
+	if err != nil {
+		t.Fatalf("expected no error on retry, got %v", err)
+	}
+	if name != "api-registry" {
+		t.Fatalf("unexpected secret name: %s", name)
+	}
+	secret, err := k8s.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secret.Type != corev1.SecretTypeDockerConfigJson || !strings.Contains(string(secret.Data[corev1.DockerConfigJsonKey]), "hunter2") {
+		t.Fatal("retry must replace stale registry credentials with the current dockerconfigjson")
+	}
+}
+
+func TestCheckWorkloadPodImageErrorsReturnsListError(t *testing.T) {
+	k8s := fake.NewSimpleClientset()
+	k8s.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("pod list unavailable")
+	})
+	err := checkWorkloadPodImageErrors(context.Background(), k8s, "scan", "api")
+	if err == nil || !strings.Contains(err.Error(), "pod list unavailable") {
+		t.Fatalf("expected pod list error, got %v", err)
+	}
+}
+
+func TestCreateSandboxCreatesRegistryPullSecretForStatefulTopologyWorkload(t *testing.T) {
+	ctx := context.Background()
+	namespace := "aegis-war-room-scan-1"
+	k8s := fake.NewSimpleClientset()
+	var createdStatefulSet *appsv1.StatefulSet
+	k8s.PrependReactor("create", "statefulsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		createdStatefulSet = action.(k8stesting.CreateAction).GetObject().(*appsv1.StatefulSet)
+		return true, createdStatefulSet, nil
+	})
+	k8s.PrependReactor("get", "statefulsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ready := createdStatefulSet.DeepCopy()
+		ready.Namespace = namespace
+		ready.Status = appsv1.StatefulSetStatus{ObservedGeneration: ready.Generation, ReadyReplicas: 1}
+		return true, ready, nil
+	})
+	k8s.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, action.(k8stesting.CreateAction).GetObject(), nil
+	})
+
+	activities := NewActivities(k8s)
+	_, err := activities.CreateSandbox(ctx, SandboxRequest{
+		ScanID: "scan-1",
+		TopologyJSON: `{"deployments": [{
+			"name": "db",
+			"image": "registry.example.com/org/db:1.0",
+			"ports": [{"port": 5432}],
+			"stateful": true,
+			"registry": {"host": "registry.example.com", "username": "bot", "password": "hunter2"}
+		}]}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateSandbox returned error: %v", err)
+	}
+	if createdStatefulSet == nil {
+		t.Fatalf("expected a statefulset to be created")
+	}
+	pullSecrets := createdStatefulSet.Spec.Template.Spec.ImagePullSecrets
+	if len(pullSecrets) != 1 || pullSecrets[0].Name != "db-registry" {
+		t.Fatalf("expected PodSpec.ImagePullSecrets to reference db-registry, got %+v", pullSecrets)
+	}
+}
+
+func TestWaitForDeploymentReadyFailsFastOnImagePullError(t *testing.T) {
+	namespace := "aegis-war-room-scan-1"
+	name := "api"
+	k8s := fake.NewSimpleClientset(
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-abc", Namespace: namespace, Labels: map[string]string{"app": name}},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  name,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "unauthorized"}},
+			}}},
+		},
+	)
+	activities := NewActivities(k8s)
+
+	err := activities.waitForDeploymentReady(context.Background(), namespace, name, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "ImagePullBackOff") {
+		t.Fatalf("expected fast ImagePullBackOff error, got %v", err)
+	}
+}
+
+func TestWaitForStatefulSetReadyFailsFastOnImagePullError(t *testing.T) {
+	namespace := "aegis-war-room-scan-1"
+	name := "db"
+	k8s := fake.NewSimpleClientset(
+		&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-0", Namespace: namespace, Labels: map[string]string{"app": name}},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  name,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull", Message: "unauthorized"}},
+			}}},
+		},
+	)
+	activities := NewActivities(k8s)
+
+	err := activities.waitForStatefulSetReady(context.Background(), namespace, name, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "ErrImagePull") {
+		t.Fatalf("expected fast ErrImagePull error, got %v", err)
+	}
+}
+
+func TestCreateSandboxFailsFastOnRequiredTopologyWorkloadRegistryError(t *testing.T) {
+	ctx := context.Background()
+	namespace := "aegis-war-room-scan-1"
+	k8s := fake.NewSimpleClientset()
+	var createdDeployment *appsv1.Deployment
+	k8s.PrependReactor("create", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		createdDeployment = action.(k8stesting.CreateAction).GetObject().(*appsv1.Deployment)
+		return true, createdDeployment, nil
+	})
+	k8s.PrependReactor("create", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, action.(k8stesting.CreateAction).GetObject(), nil
+	})
+	k8s.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		notReady := createdDeployment.DeepCopy()
+		notReady.Namespace = namespace
+		return true, notReady, nil
+	})
+	if _, err := k8s.CoreV1().Pods(namespace).Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-abc", Namespace: namespace, Labels: map[string]string{"app": "api"}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "api",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "unauthorized"}},
+		}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed pod: %v", err)
+	}
+
+	activities := NewActivities(k8s)
+	_, err := activities.CreateSandbox(ctx, SandboxRequest{
+		ScanID: "scan-1",
+		TopologyJSON: `{"deployments": [{
+			"name": "api",
+			"image": "registry.example.com/org/api:1.0",
+			"ports": [{"port": 8080}],
+			"required": true,
+			"registry": {"host": "registry.example.com", "username": "bot", "password": "wrong"}
+		}]}`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "ImagePullBackOff") {
+		t.Fatalf("expected a terminal ImagePullBackOff error, got %v", err)
+	}
+}
+
 func TestWaitForPodReadyReturnsReadAndTimeoutErrors(t *testing.T) {
 	t.Run("read error", func(t *testing.T) {
 		k8s := fake.NewSimpleClientset()

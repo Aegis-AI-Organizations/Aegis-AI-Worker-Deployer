@@ -2,6 +2,7 @@ package deployer
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -240,6 +241,7 @@ func (w *TopologyWorkload) UnmarshalJSON(data []byte) error {
 		PodSecurityContext: alias.PodSecurityContext,
 		Stateful:           alias.Stateful,
 		Service:            alias.Service,
+		Registry:           alias.Registry,
 	}
 	return nil
 }
@@ -1221,6 +1223,10 @@ func (a *Activities) createDeployment(ctx context.Context, namespace, scanID, na
 	if err := a.createWorkloadFileResources(ctx, namespace, name, workload); err != nil {
 		return err
 	}
+	registrySecretName, err := a.createRegistryPullSecret(ctx, namespace, name, workload)
+	if err != nil {
+		return err
+	}
 	containerPorts := workload.containerPorts()
 	readinessProbe := workloadReadinessProbe(containerPorts)
 	var livenessProbe *corev1.Probe
@@ -1259,6 +1265,9 @@ func (a *Activities) createDeployment(ctx context.Context, namespace, scanID, na
 		}},
 	}
 	podSpec.InitContainers = append(workload.waitForInitContainers(workloads), podSpec.InitContainers...)
+	if registrySecretName != "" {
+		podSpec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: registrySecretName}}
+	}
 	if workload.Stateful {
 		return a.createStatefulSet(ctx, namespace, scanID, name, labels, replicas, podSpec, workload)
 	}
@@ -1281,7 +1290,7 @@ func (a *Activities) createDeployment(ctx context.Context, namespace, scanID, na
 		},
 	}
 
-	_, err := a.k8s.AppsV1().Deployments(namespace).Create(ctx, deployment, metav1.CreateOptions{})
+	_, err = a.k8s.AppsV1().Deployments(namespace).Create(ctx, deployment, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		log.Printf("[CreateSandbox] deployment %s/%s already exists", namespace, name)
 		return nil
@@ -1623,8 +1632,53 @@ func fileKey(filePath string) string {
 	return key
 }
 
-func workloadConfigMapName(name string) string    { return name + "-config" }
-func workloadSecretName(name string) string       { return name + "-secret" }
+func workloadConfigMapName(name string) string      { return name + "-config" }
+func workloadSecretName(name string) string         { return name + "-secret" }
+func workloadRegistrySecretName(name string) string { return name + "-registry" }
+
+func buildDockerConfigJSON(registry RegistryAuth) ([]byte, error) {
+	auth := base64.StdEncoding.EncodeToString([]byte(registry.Username + ":" + registry.Password))
+	config := map[string]map[string]map[string]string{
+		"auths": {
+			registry.Host: {
+				"username": registry.Username,
+				"password": registry.Password,
+				"auth":     auth,
+			},
+		},
+	}
+	return json.Marshal(config)
+}
+
+func (a *Activities) createRegistryPullSecret(ctx context.Context, namespace, name string, workload TopologyWorkload) (string, error) {
+	if workload.Registry == nil {
+		return "", nil
+	}
+	secretName := workloadRegistrySecretName(name)
+	dockerConfigJSON, err := buildDockerConfigJSON(*workload.Registry)
+	if err != nil {
+		return "", fmt.Errorf("build registry secret for %s: %w", name, err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: secretName},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: dockerConfigJSON},
+	}
+	if _, err := a.k8s.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{}); apierrors.IsAlreadyExists(err) {
+		current, getErr := a.k8s.CoreV1().Secrets(namespace).Get(ctx, secretName, metav1.GetOptions{})
+		if getErr != nil {
+			return "", fmt.Errorf("read registry secret %s/%s: %w", namespace, secretName, getErr)
+		}
+		current.Type = secret.Type
+		current.Data = secret.Data
+		if _, updateErr := a.k8s.CoreV1().Secrets(namespace).Update(ctx, current, metav1.UpdateOptions{}); updateErr != nil {
+			return "", fmt.Errorf("update registry secret %s/%s: %w", namespace, secretName, updateErr)
+		}
+	} else if err != nil {
+		return "", fmt.Errorf("create registry secret %s/%s: %w", namespace, secretName, err)
+	}
+	return secretName, nil
+}
 func workloadConfigVolumeName(name string) string { return name + "-config" }
 func workloadSecretVolumeName(name string) string { return name + "-secret" }
 func workloadPostgresBootstrapName(name string) string {
@@ -1655,6 +1709,9 @@ func (a *Activities) waitForStatefulSetReady(ctx context.Context, namespace, nam
 		statefulSet, err := a.k8s.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return fmt.Errorf("read statefulset %s/%s: %w", namespace, name, err)
+		}
+		if err := checkWorkloadPodImageErrors(ctx, a.k8s, namespace, name); err != nil {
+			return err
 		}
 
 		expected := int32(1)
