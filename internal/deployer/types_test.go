@@ -51,3 +51,13 @@ func TestTopologyMarshalIndentNeverLeaksRegistryPassword(t *testing.T) {
 		t.Fatalf("topology JSON leaked the registry password: %s", data)
 	}
 }
+
+func TestRegistryAuthMarshalJSONKeepsRefVisible(t *testing.T) {
+	data, err := json.Marshal(RegistryAuth{Host: "registry.example.com", Ref: "scan-123"})
+	if err != nil {
+		t.Fatalf("Marshal returned error: %v", err)
+	}
+	if !strings.Contains(string(data), `"ref":"scan-123"`) {
+		t.Fatalf("expected ref to be visible, got: %s", data)
+	}
+}

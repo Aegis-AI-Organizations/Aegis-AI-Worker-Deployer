@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -438,7 +439,15 @@ func (a *Activities) createTopologySandbox(ctx context.Context, scanID, namespac
 			continue
 		}
 		endpoint := workloadEndpoint(namespace, name, ports)
-		updateWorkloadStatus(statuses, name, "ready", endpoint, "")
+		statusErr := ""
+		if len(ports) == 0 {
+			podIP, ipErr := a.workloadPodIP(ctx, namespace, scanID, name)
+			endpoint = podIP
+			if ipErr != nil {
+				statusErr = ipErr.Error()
+			}
+		}
+		updateWorkloadStatus(statuses, name, "ready", endpoint, statusErr)
 	}
 
 	for _, workload := range workloads {
@@ -507,6 +516,25 @@ func (a *Activities) createTopologySandbox(ctx context.Context, scanID, namespac
 	endpoint := fmt.Sprintf("http://%s.%s.svc.cluster.local", endpointServiceName, namespace)
 	if endpointPort > 0 {
 		endpoint = fmt.Sprintf("%s:%d", endpoint, endpointPort)
+	}
+	if len(topologyPortsForWorkload(createdWorkloads, endpointServiceName)) == 0 {
+		// No Service exists for a zero-port workload; use its Pod IP.
+		status, ok := findWorkloadStatus(statuses, endpointServiceName)
+		if ok && status.Endpoint != "" {
+			endpoint = status.Endpoint
+		} else {
+			// Without a Pod IP the fallback http:// string points at a Service
+			// that does not exist; fail fast with the real cause instead.
+			reason := "no pod IP was resolved"
+			if ok && strings.TrimSpace(status.Error) != "" {
+				reason = strings.TrimSpace(status.Error)
+			}
+			return SandboxResponse{
+				Namespace: namespace,
+				Workloads: statuses,
+				Summary:   summarizeSandboxWorkloads(len(workloads), statuses, false),
+			}, fmt.Errorf("zero-port topology workload %q has no reachable endpoint: %s", endpointServiceName, reason)
+		}
 	}
 	log.Printf("[CreateSandbox] scan=%s topology sandbox ready endpoint=%s", scanID, endpoint)
 	return SandboxResponse{
@@ -1655,7 +1683,21 @@ func (a *Activities) createRegistryPullSecret(ctx context.Context, namespace, na
 		return "", nil
 	}
 	secretName := workloadRegistrySecretName(name)
-	dockerConfigJSON, err := buildDockerConfigJSON(*workload.Registry)
+	registry := *workload.Registry
+	if registry.Ref != "" && registry.Password == "" {
+		if a.brainClient == nil {
+			return "", fmt.Errorf("redeem registry credential for %s: brain client not configured", name)
+		}
+		host, username, password, found, err := a.brainClient.RedeemRegistryCredential(ctx, registry.Ref)
+		if err != nil {
+			return "", fmt.Errorf("redeem registry credential for %s: %w", name, err)
+		}
+		if !found {
+			return "", fmt.Errorf("registry credential reference %q not found or expired", registry.Ref)
+		}
+		registry.Host, registry.Username, registry.Password = host, username, password
+	}
+	dockerConfigJSON, err := buildDockerConfigJSON(registry)
 	if err != nil {
 		return "", fmt.Errorf("build registry secret for %s: %w", name, err)
 	}
@@ -1764,6 +1806,22 @@ func workloadReadinessProbe(_ []corev1.ContainerPort) *corev1.Probe {
 	// Topology ports describe intended exposure, but extracted containers may not
 	// actually listen on those ports. Avoid false not-ready states in sandboxes.
 	return nil
+}
+
+// workloadPodIP returns the bare IP of the first Pod backing a workload, or ""
+// when none is found. Used for zero-port workloads that have no Service. A
+// failed Pod List is returned so callers can surface the real cause.
+func (a *Activities) workloadPodIP(ctx context.Context, namespace, scanID, name string) (string, error) {
+	pods, err := a.k8s.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labels.SelectorFromSet(topologyLabels(scanID, name)).String(),
+	})
+	if err != nil {
+		return "", fmt.Errorf("list pods for workload %q: %w", name, err)
+	}
+	if len(pods.Items) == 0 {
+		return "", nil
+	}
+	return pods.Items[0].Status.PodIP, nil
 }
 
 func (a *Activities) createTopologyService(ctx context.Context, namespace, scanID, name string, workload TopologyWorkload) error {
