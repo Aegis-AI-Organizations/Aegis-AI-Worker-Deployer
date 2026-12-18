@@ -439,10 +439,15 @@ func (a *Activities) createTopologySandbox(ctx context.Context, scanID, namespac
 			continue
 		}
 		endpoint := workloadEndpoint(namespace, name, ports)
+		statusErr := ""
 		if len(ports) == 0 {
-			endpoint = a.workloadPodIP(ctx, namespace, scanID, name)
+			podIP, ipErr := a.workloadPodIP(ctx, namespace, scanID, name)
+			endpoint = podIP
+			if ipErr != nil {
+				statusErr = ipErr.Error()
+			}
 		}
-		updateWorkloadStatus(statuses, name, "ready", endpoint, "")
+		updateWorkloadStatus(statuses, name, "ready", endpoint, statusErr)
 	}
 
 	for _, workload := range workloads {
@@ -514,8 +519,21 @@ func (a *Activities) createTopologySandbox(ctx context.Context, scanID, namespac
 	}
 	if len(topologyPortsForWorkload(createdWorkloads, endpointServiceName)) == 0 {
 		// No Service exists for a zero-port workload; use its Pod IP.
-		if status, ok := findWorkloadStatus(statuses, endpointServiceName); ok && status.Endpoint != "" {
+		status, ok := findWorkloadStatus(statuses, endpointServiceName)
+		if ok && status.Endpoint != "" {
 			endpoint = status.Endpoint
+		} else {
+			// Without a Pod IP the fallback http:// string points at a Service
+			// that does not exist; fail fast with the real cause instead.
+			reason := "no pod IP was resolved"
+			if ok && strings.TrimSpace(status.Error) != "" {
+				reason = strings.TrimSpace(status.Error)
+			}
+			return SandboxResponse{
+				Namespace: namespace,
+				Workloads: statuses,
+				Summary:   summarizeSandboxWorkloads(len(workloads), statuses, false),
+			}, fmt.Errorf("zero-port topology workload %q has no reachable endpoint: %s", endpointServiceName, reason)
 		}
 	}
 	log.Printf("[CreateSandbox] scan=%s topology sandbox ready endpoint=%s", scanID, endpoint)
@@ -1791,15 +1809,19 @@ func workloadReadinessProbe(_ []corev1.ContainerPort) *corev1.Probe {
 }
 
 // workloadPodIP returns the bare IP of the first Pod backing a workload, or ""
-// when none is found. Used for zero-port workloads that have no Service.
-func (a *Activities) workloadPodIP(ctx context.Context, namespace, scanID, name string) string {
+// when none is found. Used for zero-port workloads that have no Service. A
+// failed Pod List is returned so callers can surface the real cause.
+func (a *Activities) workloadPodIP(ctx context.Context, namespace, scanID, name string) (string, error) {
 	pods, err := a.k8s.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: labels.SelectorFromSet(topologyLabels(scanID, name)).String(),
 	})
-	if err != nil || len(pods.Items) == 0 {
-		return ""
+	if err != nil {
+		return "", fmt.Errorf("list pods for workload %q: %w", name, err)
 	}
-	return pods.Items[0].Status.PodIP
+	if len(pods.Items) == 0 {
+		return "", nil
+	}
+	return pods.Items[0].Status.PodIP, nil
 }
 
 func (a *Activities) createTopologyService(ctx context.Context, namespace, scanID, name string, workload TopologyWorkload) error {

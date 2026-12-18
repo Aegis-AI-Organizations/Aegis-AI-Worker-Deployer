@@ -3016,3 +3016,96 @@ func TestCreateSandboxResolvesZeroPortWorkloadEndpointToPodIP(t *testing.T) {
 		t.Fatalf("unexpected endpoint: %s", response.Endpoint)
 	}
 }
+
+func TestCreateSandboxFailsFastWhenZeroPortWorkloadImagePullFails(t *testing.T) {
+	ctx := context.Background()
+	namespace := "aegis-war-room-scan-1"
+	k8s := fake.NewSimpleClientset(fakeSandboxRuntimeClass())
+	origReadyTimeout := topologyDeploymentReadyTimeout
+	topologyDeploymentReadyTimeout = time.Millisecond
+	defer func() { topologyDeploymentReadyTimeout = origReadyTimeout }()
+
+	createdDeployments := map[string]*appsv1.Deployment{}
+	k8s.PrependReactor("create", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		deployment := action.(k8stesting.CreateAction).GetObject().(*appsv1.Deployment)
+		createdDeployments[deployment.Name] = deployment
+		return true, deployment, nil
+	})
+	k8s.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		deployment := createdDeployments[action.(k8stesting.GetAction).GetName()]
+		if deployment == nil {
+			return false, nil, nil
+		}
+		notReady := deployment.DeepCopy()
+		notReady.Namespace = namespace
+		notReady.Generation = 1
+		notReady.Status = appsv1.DeploymentStatus{ObservedGeneration: 1}
+		return true, notReady, nil
+	})
+	_, err := k8s.CoreV1().Pods(namespace).Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "target-pod", Labels: topologyLabels("scan-1", "target")},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "target",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason: "ImagePullBackOff", Message: "pull failed",
+				}},
+			}},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("seed pod: %v", err)
+	}
+
+	response, err := NewActivities(k8s).CreateSandbox(ctx, SandboxRequest{
+		ScanID:       "scan-1",
+		TopologyJSON: `{"workloads":[{"name":"target","image":"registry.example.com/org/api:1.0"}]}`,
+	})
+	if err == nil {
+		t.Fatalf("expected error, got endpoint %q", response.Endpoint)
+	}
+	if response.Endpoint != "" {
+		t.Fatalf("expected no endpoint, got %q", response.Endpoint)
+	}
+	if !strings.Contains(err.Error(), "ImagePullBackOff") {
+		t.Fatalf("expected error to carry ImagePullBackOff, got %v", err)
+	}
+}
+
+func TestCreateSandboxFailsFastWhenZeroPortWorkloadPodListFails(t *testing.T) {
+	ctx := context.Background()
+	namespace := "aegis-war-room-scan-1"
+	k8s := fake.NewSimpleClientset(fakeSandboxRuntimeClass())
+	createdDeployments := map[string]*appsv1.Deployment{}
+	k8s.PrependReactor("create", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		deployment := action.(k8stesting.CreateAction).GetObject().(*appsv1.Deployment)
+		createdDeployments[deployment.Name] = deployment
+		return true, deployment, nil
+	})
+	k8s.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		deployment := createdDeployments[action.(k8stesting.GetAction).GetName()]
+		if deployment == nil {
+			return false, nil, nil
+		}
+		ready := deployment.DeepCopy()
+		ready.Namespace = namespace
+		ready.Generation = 1
+		ready.Status = appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			UpdatedReplicas:    *deployment.Spec.Replicas,
+			AvailableReplicas:  *deployment.Spec.Replicas,
+		}
+		return true, ready, nil
+	})
+	k8s.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("pods list boom")
+	})
+
+	_, err := NewActivities(k8s).CreateSandbox(ctx, SandboxRequest{
+		ScanID:       "scan-1",
+		TopologyJSON: `{"workloads":[{"name":"target","image":"gitea/gitea:1.22"}]}`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "pods list boom") {
+		t.Fatalf("expected pod list failure to surface, got %v", err)
+	}
+}
